@@ -21,7 +21,7 @@ NAME: Final[str] = "Benni Media Apply"
 
 DATA_COORDINATOR: Final[str] = "coordinator"
 SLEEP_TV_STORAGE_VERSION: Final[int] = 1
-SLEEP_TV_EVIDENCE_CONTRACT_VERSION: Final[str] = "1.0.0"
+SLEEP_TV_EVIDENCE_CONTRACT_VERSION: Final[str] = "1.1.0"
 
 
 def sleep_tv_storage_key(entry_id: str) -> str:
@@ -167,6 +167,8 @@ CONF_TV_PLAYER: Final[str] = "tv_player_entity"
 # R24 — Sleep-TV-Off: Lichtschalter-Taste, deren Druck (State-Change) den Timer
 # um eine Runde verlängert. Optional; ungebunden = keine Verlängerung möglich.
 CONF_SLEEP_TV_EXTEND: Final[str] = "sleep_tv_extend_entity"
+CONF_SLEEP_TV_MOTION: Final[str] = "sleep_tv_motion_entity"
+CONF_SLEEP_TV_VOLUME: Final[str] = "sleep_tv_volume_entity"
 # R23 — Wake-Sequenz: Liste der Wake-Trigger-Entities (Kaffeemaschine, Fenster,
 # PS5-Ein, PC-Ein, Private-Time). Steigende Flanke EINER davon startet die Sequenz.
 # Bewusst NICHT TV/ATV (Schutz vor Fernbedienungs-Klick im Schlaf).
@@ -184,6 +186,7 @@ WATCH_KEYS: Final[tuple[str, ...]] = (
     CONF_HOMEPODS_PLAYER, CONF_DENON_PLAYER, CONF_SUBWOOFER_SWITCH,
     CONF_PC_POWER, CONF_TV_POWER, CONF_DENON_POWER, CONF_BIO_STATE,
     CONF_MEDIA_DEVICE, CONF_TV_PLAYER, CONF_SLEEP_TV_EXTEND,
+    CONF_SLEEP_TV_MOTION, CONF_SLEEP_TV_VOLUME,
     CONF_WAKE_TRIGGERS,
 )
 # benni_media#16 — die Pods sind ein Config-Slot, werden aber NICHT beobachtet:
