@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
@@ -39,6 +39,7 @@ from .const import (
     ACTION_RESUME,
     ACTION_START_RADIO,
     BIO_AWAKE_VALUES,
+    BIO_PROVISIONAL_SLEEP_VALUE,
     BIO_SLEEP_CONTEXT_VALUES,
     BIO_SLEEP_VALUE,
     CONF_ACTION,
@@ -78,6 +79,8 @@ from .const import (
     CONF_RADIO_AUTOSTART,
     CONF_RADIO_RESUME_DELAY,
     CONF_SLEEP_TV_EXTEND,
+    CONF_SLEEP_TV_MOTION,
+    CONF_SLEEP_TV_VOLUME,
     CONF_SLEEP_TV_NOTIFY,
     CONF_SLEEP_TV_OFF_DELAY,
     CONF_SLEEP_TV_WARN_LEAD,
@@ -219,6 +222,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._sleep_tv_last_saved: dict[str, Any] | None = None
         self._sleep_tv_save_lock = asyncio.Lock()
         self._last_extend_state: str | None = None
+        self._sleep_tv_volume_rejection: str | None = None
         self._wake_task: Optional[asyncio.Task] = None
         self._last_wake_states: dict[str, bool] = {}
         self._last_bio_state: str | None = None
@@ -395,8 +399,98 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.entry.async_on_unload(self._stuck_mute_backstop_unsub)
 
     @callback
-    def _on_state_change(self, _event: Event) -> None:
-        self.async_set_updated_data(self._compute())
+    def _on_state_change(self, event: Event) -> None:
+        wake = self._sleep_tv_wake_from_event(event)
+        self.async_set_updated_data(self._compute(sleep_tv_wake=wake))
+
+    def _sleep_tv_volume_entity(self) -> str | None:
+        return self._entity_id(CONF_SLEEP_TV_VOLUME) or self._entity_id(CONF_DENON_PLAYER)
+
+    def _sleep_tv_wake_from_event(self, event: Event) -> logic.SleepTvWake | None:
+        entity_id = event.data.get("entity_id")
+        if not entity_id or self._state(CONF_BIO_STATE) != BIO_PROVISIONAL_SLEEP_VALUE:
+            return None
+        motion = entity_id == self._entity_id(CONF_SLEEP_TV_MOTION)
+        volume = entity_id == self._sleep_tv_volume_entity()
+        if not motion and not volume:
+            return None
+        old, new = event.data.get("old_state"), event.data.get("new_state")
+        when = event.time_fired
+        raw_reference = self._attr(CONF_BIO_STATE, "sleep_reference_start")
+        reference = dt_util.parse_datetime(raw_reference) if isinstance(raw_reference, str) else None
+        if reference is not None and when <= reference:
+            return None
+        if (
+            old is None or new is None
+            or old.attributes.get("restored") or new.attributes.get("restored")
+            or old.state in ("unknown", "unavailable")
+            or new.state in ("unknown", "unavailable")
+        ):
+            if volume:
+                self._sleep_tv_volume_rejection = "missing_unavailable_or_restored"
+            return None
+        if motion:
+            if old.state == "off" and new.state == "on":
+                return logic.SleepTvWake("hall_motion", "binary_sensor", when.timestamp())
+            return None
+        if (
+            old.state in PLAYER_OFF_VALUES or new.state in PLAYER_OFF_VALUES
+            or old.attributes.get("source") != new.attributes.get("source")
+        ):
+            self._sleep_tv_volume_rejection = "player_power_or_source_transition"
+            return None
+        old_level = logic.reported_volume(old.attributes.get("volume_level"))
+        level = logic.reported_volume(new.attributes.get("volume_level"))
+        if old_level is None or level is None:
+            self._sleep_tv_volume_rejection = "missing_volume"
+            return None
+        if abs(level - old_level) < 1e-6:
+            return None
+        state = self._sleep_tv_state
+        commands = state.volume_commands if state.volume_command_entity == entity_id else {}
+        context = new.context
+        if context.id in commands or context.parent_id in commands:
+            self._sleep_tv_volume_rejection = "own_volume_context"
+            return None
+        if context.parent_id is not None:
+            self._sleep_tv_volume_rejection = "automation_context"
+            return None
+        user_action = context.user_id is not None and context.id != old.context.id
+        if not user_action and logic.matches_volume_echo(
+            commands, level, when.timestamp(), denon=entity_id == self._entity_id(CONF_DENON_PLAYER)
+        ):
+            self._sleep_tv_volume_rejection = "own_volume_echo"
+            return None
+        self._sleep_tv_volume_rejection = None
+        origin = "ha_user" if user_action else "device"
+        return logic.SleepTvWake("manual_volume", origin, when.timestamp())
+
+    def _record_sleep_tv_volume_command(self, data: dict[str, Any]) -> Context | None:
+        player = self._sleep_tv_volume_entity()
+        if not player:
+            return None
+        entities = data.get("entity_id")
+        targets = {entities} if isinstance(entities, str) else set(entities or ())
+        if player not in targets and not (
+            player == self._entity_id(CONF_HOMEPODS_PLAYER)
+            and targets.intersection(self._homepods_volume_targets())
+        ):
+            return None
+        target = logic.reported_volume(data.get("volume_level"))
+        if target is None:
+            return None
+        context = Context()
+        now = dt_util.utcnow().timestamp()
+        state = self._sleep_tv_state
+        recent = (
+            logic.recent_volume_commands(state.volume_commands, now)
+            if state.volume_command_entity == player else {}
+        )
+        recent[context.id] = [now, target]
+        state.volume_command_entity = player
+        state.volume_commands = dict(list(recent.items())[-256:])
+        self._persist_sleep_tv()
+        return context
 
     @callback
     def _on_pod_state_change(self, _event: Event) -> None:
@@ -578,7 +672,9 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             audio_owner=self._state(CONF_AUDIO_OWNER),
         )
 
-    def _compute(self, *, force_execute: bool = False) -> dict[str, Any]:
+    def _compute(
+        self, *, force_execute: bool = False, sleep_tv_wake: logic.SleepTvWake | None = None
+    ) -> dict[str, Any]:
         inputs = self._build_inputs()
         media_blocked = logic.media_block_reason(inputs) is not None
         if self._playback_recovery_stage == "initial_start":
@@ -628,7 +724,6 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         nplan, self._nachlauf_state = logic.decide_denon_nachlauf(
             inputs, self._nachlauf_state
         )
-        twol, self._tv_wol_state = logic.decide_tv_wol(inputs, self._tv_wol_state)
         previous_bio_state = self._last_bio_state
         bio_to_awake, _ = self._bio_edges()   # sleep-Edge nur noch für media_state relevant
         self._schedule_stop_latch_reset(
@@ -641,6 +736,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             wake_trigger_fired=self._wake_trigger_fired(bio_to_awake),
         )
         now_epoch = dt_util.utcnow().timestamp()
+        had_wake_deadline = self._sleep_tv_state.timer_source in logic.SLEEP_TV_WAKE_SOURCES
         splan, self._sleep_tv_state = logic.decide_sleep_tv(
             edge_inp,
             self._sleep_tv_state,
@@ -649,7 +745,18 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 CONF_SLEEP_TV_OFF_DELAY, DEFAULT_SLEEP_TV_OFF_DELAY
             ),
             confirm_s=DEFAULT_SLEEP_TV_OFF_CONFIRM,
+            wake=sleep_tv_wake,
         )
+        twol, self._tv_wol_state = logic.decide_tv_wol(inputs, self._tv_wol_state)
+        if (
+            inputs.bio_state == BIO_PROVISIONAL_SLEEP_VALUE
+            and (had_wake_deadline or self._sleep_tv_state.timer_source in logic.SLEEP_TV_WAKE_SOURCES)
+            and logic._sleep_tv_is_off(inputs) is not False
+            and (twol.fire or self._tv_wol_state.pending or self._tv_wol_state.wol_available)
+        ):
+            self._tv_wol_state.consume("r12:presleep_wake_tv_stays_off")
+            self._tv_wol_state.suppressed_reason = "r12:presleep_wake_tv_stays_off"
+            twol.fire = False
         wplan = logic.decide_wake(edge_inp)
         wake_radio_start = bool(
             wplan.fire
@@ -1104,11 +1211,25 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     # ----- execution (side effects) -----
+    async def _call_service(
+        self, domain: str, service: str, data: dict[str, Any], *, blocking: bool
+    ) -> None:
+        context = (
+            self._record_sleep_tv_volume_command(data)
+            if (domain, service) == ("media_player", "volume_set") else None
+        )
+        if context is None:
+            await self.hass.services.async_call(domain, service, data, blocking=blocking)
+        else:
+            await self.hass.services.async_call(
+                domain, service, data, blocking=blocking, context=context
+            )
+
     async def _svc(
         self, domain: str, service: str, data: dict[str, Any], blocking: bool = False
     ) -> None:
         try:
-            await self.hass.services.async_call(domain, service, data, blocking=blocking)
+            await self._call_service(domain, service, data, blocking=blocking)
         except Exception as err:  # noqa: BLE001 — Geräte-Fehler dürfen Apply nicht crashen.
             _LOGGER.warning("media_apply: %s.%s %s failed: %s", domain, service, data, err)
 
@@ -1195,7 +1316,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             for i, lv in enumerate(levels):
                 self._ramp_step = i + 1
-                await self.hass.services.async_call(
+                await self._call_service(
                     "media_player", "volume_set",
                     {"entity_id": entity_ids, "volume_level": lv}, blocking=True,
                 )
@@ -2457,6 +2578,10 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "sleep_reference_start": state.sleep_reference_start,
             "deadline": self._epoch_iso(state.deadline),
             "timer_source": state.timer_source,
+            "last_wake_signal": state.last_wake_source,
+            "last_wake_origin": state.last_wake_origin,
+            "last_wake_at": self._epoch_iso(state.last_wake_at),
+            "volume_wake_rejection": self._sleep_tv_volume_rejection,
             "off_confirmed_since": self._epoch_iso(state.off_confirmed_since),
             "off_confirmed_at": self._epoch_iso(state.off_confirmed_at),
             "off_confirmation_seconds": DEFAULT_SLEEP_TV_OFF_CONFIRM,
@@ -2565,7 +2690,8 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ):
                 self._sleep_tv_state.warned_for_deadline = deadline
                 await self._async_persist_sleep_tv()
-                await self._sleep_tv_warn()
+                if self._sleep_tv_state.deadline == deadline and self._sleep_tv_state.armed:
+                    await self._sleep_tv_warn()
             await asyncio.sleep(max(0.0, deadline - dt_util.utcnow().timestamp()))
         except asyncio.CancelledError:
             raise
@@ -2586,6 +2712,13 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._sleep_tv_state.off_commanded_for_deadline = deadline
         self._sleep_tv_state.armed = False
         await self._async_persist_sleep_tv()
+        current = self._build_inputs()
+        if (
+            self._sleep_tv_state.deadline != deadline
+            or current.bio_state not in BIO_SLEEP_CONTEXT_VALUES
+            or logic._sleep_tv_is_off(current) is not False
+        ):
+            return
         if self.apply_enabled:
             tv = self._entity_id(CONF_TV_PLAYER)
             if tv:

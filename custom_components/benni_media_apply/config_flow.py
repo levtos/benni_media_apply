@@ -39,10 +39,12 @@ from .const import (
     CONF_RADIO_RESUME_DELAY,
     CONF_RAMP_STEP_DELAY,
     CONF_RAMP_STEPS,
+    CONF_SLEEP_TV_MOTION,
     CONF_SLEEP_TV_NOTIFY,
     CONF_SLEEP_TV_OFF_DELAY,
     CONF_SLEEP_TV_WARN_LEAD,
     CONF_SLEEP_TV_WARN_MESSAGE,
+    CONF_SLEEP_TV_VOLUME,
     CONF_SUBWOOFER_SWITCH,
     CONF_TINY_DELTA,
     CONF_TV_PLAYER,
@@ -89,9 +91,14 @@ from .const import (
 _ENTITY = selector.EntitySelector(selector.EntitySelectorConfig())
 _PLAYER = selector.EntitySelector(selector.EntitySelectorConfig(domain="media_player"))
 _SWITCH = selector.EntitySelector(selector.EntitySelectorConfig(domain="switch"))
+_BINARY_SENSOR = selector.EntitySelector(
+    selector.EntitySelectorConfig(domain="binary_sensor")
+)
 _BOOL = selector.BooleanSelector()
 
-_PLAYER_KEYS = (CONF_HOMEPODS_PLAYER, CONF_DENON_PLAYER, CONF_TV_PLAYER)
+_PLAYER_KEYS = (
+    CONF_HOMEPODS_PLAYER, CONF_DENON_PLAYER, CONF_TV_PLAYER, CONF_SLEEP_TV_VOLUME
+)
 _SWITCH_KEYS = (CONF_SUBWOOFER_SWITCH,)
 _MULTI = selector.EntitySelector(selector.EntitySelectorConfig(multiple=True))
 _MULTI_KEYS = (CONF_WAKE_TRIGGERS,)
@@ -119,6 +126,8 @@ def _selector_for(key: str) -> Any:
         return _PLAYER
     if key in _SWITCH_KEYS:
         return _SWITCH
+    if key == CONF_SLEEP_TV_MOTION:
+        return _BINARY_SENSOR
     return _ENTITY
 
 

@@ -25,12 +25,19 @@ def runtime(monkeypatch):
     modules["homeassistant.config_entries"].ConfigEntry = object
     core = modules["homeassistant.core"]
     core.CALLBACK_TYPE = core.Event = core.HomeAssistant = object
+    from uuid import uuid4
+
+    def context(*, id=None, user_id=None, parent_id=None):
+        return types.SimpleNamespace(id=id or uuid4().hex, user_id=user_id, parent_id=parent_id)
+
+    core.Context = context
     core.callback = lambda fn: fn
     events = modules["homeassistant.helpers.event"]
     events.async_call_later = events.async_track_state_change_event = lambda *args: lambda: None
     events.async_track_time_interval = lambda *args: lambda: None
     dt = modules["homeassistant.util.dt"]
     dt.utcnow = lambda: datetime.now(timezone.utc)
+    dt.parse_datetime = datetime.fromisoformat
     modules["homeassistant.util"].dt = dt
 
     class Store:
@@ -596,10 +603,10 @@ def test_state_change_rechecks_persistent_policy_after_presence_hold(runtime):
     )
 
     async def run():
-        runtime.coord._on_state_change(None)
+        runtime.coord._on_state_change(types.SimpleNamespace(data={}))
         assert runtime.coord._policy_readmission_blocker == "presence_unknown"
         runtime.inputs = replace(runtime.inputs, presence_state="anwesend")
-        runtime.coord._on_state_change(None)
+        runtime.coord._on_state_change(types.SimpleNamespace(data={}))
         task = runtime.coord._playback_recovery_task
         assert task is not None
         await task

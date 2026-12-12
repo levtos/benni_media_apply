@@ -15,6 +15,7 @@ Restore (R20), Denon-Nachlauf (R13/R14), Sleep-Off (R24/R25) folgen.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from math import isclose
 from typing import Any, Awaitable, Callable, Final, Optional, Sequence
 
 from .const import (
@@ -1438,6 +1439,51 @@ def tv_screen_intent(inp: "Inputs") -> Optional[bool]:
 # --------------------------------------------------------------------------- #
 # Phase 3b — Sleep-TV-Off (R24): Sleep + TV läuft → 45 min → Warnung → TV aus
 # --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class SleepTvWake:
+    source: str
+    origin: str
+    at: float
+
+
+SLEEP_TV_WAKE_SOURCES = ("manual_volume", "hall_motion")
+VOLUME_ECHO_SECONDS = 120.0
+
+
+def reported_volume(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        level = float(value)
+    except (TypeError, ValueError):
+        return None
+    return level if 0.0 <= level <= 1.0 else None
+
+
+def recent_volume_commands(
+    commands: dict[str, list[float]], now: float
+) -> dict[str, list[float]]:
+    return {
+        context: command for context, command in commands.items()
+        if 0 <= now - command[0] <= VOLUME_ECHO_SECONDS
+    }
+
+
+def matches_volume_echo(
+    commands: dict[str, list[float]], level: float, now: float, *, denon: bool
+) -> bool:
+    for _, target in recent_volume_commands(commands, now).values():
+        expected = (target, round(target, 2))
+        if denon:
+            # HA maps 0..1 to -80..18 dB. The AVR library rounds to half
+            # decibels for HTTP and sends an integer step over Telnet.
+            db = round(min(target * 100 - 80, 18) * 2) / 2
+            expected = (target, (db + 80) / 100, int(db + 80) / 100)
+        if any(isclose(level, value, abs_tol=1e-6) for value in expected):
+            return True
+    return False
+
+
 @dataclass
 class SleepTvState:
     """Restart-safe wall-clock state for timer and continuous off evidence."""
@@ -1452,6 +1498,11 @@ class SleepTvState:
     sleep_reference_start: Optional[str] = None
     off_commanded_for_deadline: Optional[float] = None
     warned_for_deadline: Optional[float] = None
+    last_wake_source: Optional[str] = None
+    last_wake_origin: Optional[str] = None
+    last_wake_at: Optional[float] = None
+    volume_command_entity: Optional[str] = None
+    volume_commands: dict[str, list[float]] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1465,6 +1516,11 @@ class SleepTvState:
             "sleep_reference_start": self.sleep_reference_start,
             "off_commanded_for_deadline": self.off_commanded_for_deadline,
             "warned_for_deadline": self.warned_for_deadline,
+            "last_wake_source": self.last_wake_source,
+            "last_wake_origin": self.last_wake_origin,
+            "last_wake_at": self.last_wake_at,
+            "volume_command_entity": self.volume_command_entity,
+            "volume_commands": self.volume_commands,
         }
 
     @classmethod
@@ -1504,6 +1560,7 @@ def decide_sleep_tv(
     now: float = 0.0,
     delay_s: float = DEFAULT_SLEEP_TV_OFF_DELAY,
     confirm_s: float = DEFAULT_SLEEP_TV_OFF_CONFIRM,
+    wake: SleepTvWake | None = None,
 ) -> tuple[SleepTvPlan, SleepTvState]:
     """Issue #59 timer/evidence transition using absolute wall-clock deadlines."""
     if state is None:
@@ -1522,6 +1579,24 @@ def decide_sleep_tv(
         and inp.bio_state == BIO_SLEEP_VALUE
         and inp.sleep_source == "manual"
     )
+
+    wake_reset = (
+        wake is not None
+        and inp.bio_state == BIO_PROVISIONAL_SLEEP_VALUE
+        and (ns.last_wake_at is None or wake.at > ns.last_wake_at)
+    )
+    if wake_reset:
+        ns.last_wake_source = wake.source
+        ns.last_wake_origin = wake.origin
+        ns.last_wake_at = wake.at
+        ns.deadline = wake.at + DEFAULT_SLEEP_TV_OFF_DELAY
+        ns.timer_source = wake.source
+        ns.off_commanded_for_deadline = None
+        ns.warned_for_deadline = None
+        if tv_off is False:
+            p.intent = TIMER_ARM
+        reasons.append(f"r24:{wake.source}_reset")
+    wake_deadline = ns.timer_source in SLEEP_TV_WAKE_SOURCES
 
     if not sleep_context:
         if ns.armed or ns.deadline is not None or ns.off_confirmed_since is not None:
@@ -1551,7 +1626,9 @@ def decide_sleep_tv(
             ns.warned_for_deadline = None
             p.intent = TIMER_ARM
             reasons.append("issue59:manual_sleep_reset_now_plus_45m")
-        elif entered_sleep_context or tv_activated or ns.deadline is None:
+        elif not wake_deadline and (
+            entered_sleep_context or tv_activated or ns.deadline is None
+        ):
             ns.deadline = now + max(0.0, delay_s)
             ns.timer_source = (
                 "tv_activation" if tv_activated else "sleep_context_entry"
@@ -1560,7 +1637,7 @@ def decide_sleep_tv(
             ns.warned_for_deadline = None
             p.intent = TIMER_ARM
             reasons.append(f"issue59:{ns.timer_source}")
-        elif inp.sleep_tv_extend_pressed:
+        elif inp.sleep_tv_extend_pressed and not wake_reset:
             ns.deadline += max(0.0, delay_s)
             ns.timer_source = "physical_extension"
             ns.off_commanded_for_deadline = None
@@ -1575,7 +1652,15 @@ def decide_sleep_tv(
         ns.sleep_reference_start = inp.sleep_reference_start
         p.evidence = "tv_active"
     elif tv_off is True:
-        if ns.last_tv_on is not False or ns.off_confirmed_since is None:
+        if wake_deadline:
+            # Keep the new absolute deadline while off without warning or
+            # commanding the TV. A genuine activation can use the same deadline.
+            ns.armed = False
+        if wake_reset:
+            ns.off_confirmed_since = wake.at
+            ns.off_confirmed_at = None
+            reasons.append("r24:off_confirmation_restarted_by_wake")
+        elif ns.last_tv_on is not False or ns.off_confirmed_since is None:
             ns.off_confirmed_since = now
             ns.off_confirmed_at = None
             reasons.append("issue59:off_confirmation_started")
@@ -1598,6 +1683,8 @@ def decide_sleep_tv(
         # absolute TV-off deadline so restoration cannot silently reset it.
         ns.off_confirmed_since = None
         ns.off_confirmed_at = None
+        if wake_deadline:
+            ns.armed = False
         p.evidence = "unavailable"
         reasons.append("issue59:tv_unknown_not_off")
 
