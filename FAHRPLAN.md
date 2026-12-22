@@ -88,6 +88,10 @@ Analyse-Stand 2026-06-11 (alter Layer: `einhornzentrale/packages/media/`):
   Timing bleibt Coordinator (HA), nur die Klassifikation ist HA-frei getestet.
   **Offen für FLEET-70:** Frontend rendert `remaining_s`/`plan` noch nicht
   (Umbrella `benni_media` Apply-Tab) — WS-Contract liefert es bereits.
+  **Schnellspur für Pausen (0.19.20, #47):** Pläne mit `pause_homepods` laufen über
+  ein nicht verlängerbares 0,5-s-Fenster (`logic.window_decision`). Entsteht die
+  Pause beim TV-Ausschalten (LG aus, Master noch an), gilt das normale Fenster, bis
+  der LG wieder an ist. `status().debounce.lane` zeigt die laufende Spur.
 - **Phase 4b — Radio-Katalog-Port ✅ (0.8.0):** Sender→URI-Katalog (`RADIO_CATALOG`,
   6 Sender, KOPIE aus `script.media_radio_start`) inline portiert. `start_radio`
   ruft jetzt direkt `music_assistant.play_media` (media_type=radio, enqueue=replace)

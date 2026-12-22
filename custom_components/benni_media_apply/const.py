@@ -75,6 +75,15 @@ EXEC_SHADOW: Final = "shadow"        # apply_enabled aus → gar nicht ausführe
 EXEC_IMMEDIATE: Final = "immediate"  # Quiet bricht sofort durch (kein Debounce).
 EXEC_DEBOUNCE: Final = "debounce"    # Normalfall → 5s-Fenster konsolidiert Bursts.
 
+# Spur des laufenden R2-Fensters (#47). Pause-Pläne laufen über ein kurzes,
+# nicht verlängerbares Fenster; es ist nur so lang, dass eine sofort wieder
+# zurückgenommene Pause (FLEET-245, belegt 11–17 ms) nie ausgeführt wird.
+LANE_NORMAL: Final = "normal"
+LANE_PAUSE_FAST: Final = "pause_fast"
+# Normales Fenster mit einer Pause, die beim TV-Ausschalten entstanden ist.
+LANE_PAUSE_SHUTDOWN: Final = "pause_shutdown"
+PAUSE_FAST_WINDOW_SECONDS: Final[float] = 0.5
+
 # media_player-Zustände, die als "spielt" gelten.
 PLAYER_PLAYING_VALUES: Final = ("playing",)
 # Zustände, in denen ein Volume-Set sinnvoll ist (nicht unknown/unavailable/off).
