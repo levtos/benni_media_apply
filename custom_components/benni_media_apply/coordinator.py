@@ -144,6 +144,8 @@ from .const import (
     DENON_CONSUMER_DEVICES,
     DOMAIN,
     EXEC_IMMEDIATE,
+    LANE_PAUSE_FAST,
+    PAUSE_FAST_WINDOW_SECONDS,
     EXEC_SHADOW,
     PLAYER_OFF_VALUES,
     PLAYER_PLAYING_VALUES,
@@ -196,6 +198,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # benni_media#13: Startzeit des laufenden Fensters (loop.time()) für den
         # Anti-Starvation-Deckel — bleibt über ein Re-Arm hinweg erhalten.
         self._debounce_started_at: Optional[float] = None
+        self._debounce_lane: Optional[str] = None         # Spur, None = kein Fenster (#47)
         self._pending_plan: Optional[logic.ApplyPlan] = None
         # Cockpit-Regeländerungen: serverseitiger latest-wins Reapply. Der
         # Browser darf geschlossen oder neu geladen werden, ohne den Timer zu
@@ -795,7 +798,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._dispatch_private_exit(pxplan.timer)
         # R2/R3: Ausführung läuft über Debounce-Fenster + Serialisierung, Quiet
         # bricht sofort durch. Preview/Status (oben) aktualisieren sich pro Event.
-        self._schedule_execute(plan, force=force_execute)
+        self._schedule_execute(plan, inputs, force=force_execute)
         # Nachlauf-Flanken IMMER verarbeiten (Arm/Cancel-Buchwerk auch im Shadow,
         # für Observability); der reale Denon-Off ist in _run_nachlauf gegatet.
         if nplan.active:
@@ -864,7 +867,9 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ----- R2/R3: Debounce + serialisierte Ausführung -----
     @callback
-    def _schedule_execute(self, plan: "logic.ApplyPlan", *, force: bool = False) -> None:
+    def _schedule_execute(
+        self, plan: "logic.ApplyPlan", inputs: "logic.Inputs", *, force: bool = False
+    ) -> None:
         """Leitet einen Plan in die Ausführung (R2/R3). Quiet bricht sofort durch,
         sonst sammelt ein Debounce-Fenster Trigger-Bursts zu EINER Aktion."""
         mode = logic.execution_mode(plan)
@@ -893,17 +898,25 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # EXEC_DEBOUNCE — R2/R3-Pending-Buchführung (pure entschieden, FLEET-245):
         # triviale Re-Evals stoßen das Fenster nicht neu an (Anti-Starvation),
         # aktualisieren aber den gepufferten Plan, damit keine überholte Aktion
-        # ausgeführt wird.
-        update_pending, restart = logic.debounce_decision(
+        # ausgeführt wird. Pausen nehmen die Schnellspur (#47).
+        decision = logic.window_decision(
             plan,
-            self._debounce_unsub is not None,
+            self._debounce_lane,
+            shutdown_hold=logic.pause_held_by_shutdown(inputs, self._debounce_lane),
+            has_pending=self._pending_plan is not None,
             window_age_s=self._debounce_age(),
             max_wait_s=self.settings().debounce_max_wait_s,
         )
-        if update_pending:
+        if decision.cancel:
+            self._cancel_debounce()
+            self._pending_plan = None
+            return
+        if decision.update_pending:
             self._pending_plan = plan
-        if restart:
-            self._start_debounce()
+        if decision.restart:
+            self._start_debounce(decision.lane, reset_age=decision.reset_age)
+        else:
+            self._debounce_lane = decision.lane
 
     def _debounce_age(self) -> Optional[float]:
         """Alter des laufenden R2-Fensters in Sekunden (benni_media#13)."""
@@ -912,12 +925,15 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return max(0.0, self.hass.loop.time() - self._debounce_started_at)
 
     @callback
-    def _start_debounce(self) -> None:
+    def _start_debounce(self, lane: str, *, reset_age: bool = False) -> None:
         # Startzeit über das Re-Arm hinweg halten — sonst setzt jeder Burst-Trigger
         # das Alter zurück und der Anti-Starvation-Deckel könnte nie greifen.
-        started = self._debounce_started_at
+        started = None if reset_age else self._debounce_started_at
         self._cancel_debounce()
         window = self.settings().debounce_seconds
+        if lane == LANE_PAUSE_FAST:
+            window = min(window, PAUSE_FAST_WINDOW_SECONDS)
+        self._debounce_lane = lane
         now = self.hass.loop.time()
         self._debounce_started_at = started if started is not None else now
         self._debounce_deadline = now + window
@@ -932,10 +948,12 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Fenster verworfen → Alter zurücksetzen. `_start_debounce` sichert die
         # Startzeit vorher und stellt sie beim Re-Arm wieder her (#13).
         self._debounce_started_at = None
+        self._debounce_lane = None
 
     @callback
     def _fire_debounce(self, _now) -> None:
         self._debounce_unsub = None
+        self._debounce_lane = None
         self._debounce_deadline = None
         self._debounce_started_at = None
         self.hass.async_create_task(self._execute_serialized())
@@ -1070,6 +1088,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "denon_immediate": s.denon_immediate,
                 "pending": self._debounce_unsub is not None,
                 "remaining_s": self._debounce_remaining(),
+                "lane": self._debounce_lane,
                 # Der eine konsolidierte, noch nicht ausgeführte Plan (latest-wins,
                 # KEINE Stale-FIFO) — Cockpit zeigt damit „was als Nächstes käme".
                 "plan": self._pending_plan.as_dict() if self._pending_plan else None,

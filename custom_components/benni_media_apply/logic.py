@@ -45,6 +45,9 @@ from .const import (
     DEFAULT_WAKE_DEBOUNCE,
     DEFAULT_WAKE_START_VOLUME,
     EXEC_DEBOUNCE,
+    LANE_NORMAL,
+    LANE_PAUSE_FAST,
+    LANE_PAUSE_SHUTDOWN,
     EXEC_IMMEDIATE,
     EXEC_SHADOW,
     PLAYER_ADDRESSABLE_VALUES,
@@ -820,6 +823,72 @@ def debounce_decision(
     if window_active:
         return True, False
     return False, False
+
+
+@dataclass(frozen=True)
+class WindowDecision:
+    """Was der Coordinator mit Puffer und Timer tun soll (#47)."""
+
+    update_pending: bool = False
+    restart: bool = False
+    reset_age: bool = False        # neues Fenster statt Verlängerung (max_wait)
+    cancel: bool = False           # Fenster samt gepuffertem Plan verwerfen
+    lane: Optional[str] = None     # Spur nach der Entscheidung (None = kein Fenster)
+
+
+def pause_held_by_shutdown(inp: "Inputs", lane: Optional[str]) -> bool:
+    """Ist diese Pause nur ein Artefakt des TV-Ausschaltens (#47)?
+
+    Beim Ausschalten meldet der TV-Master kurz noch „an", obwohl der LG schon aus
+    ist; der Kontext springt dabei von gaming auf tv. Belegt am 20.12.: Pause um
+    13:35:09.8, Master aus um 13:35:10.7, Rücknahme erst um 13:35:14.7. Der Master
+    geht also VOR der Rücknahme aus. Die laufende Shutdown-Spur hält deshalb, bis
+    der LG nachweislich wieder an ist — sonst liefe die Pause in genau dieser Lücke
+    über die Schnellspur. Ohne vorheriges Residual (Stash am PC, TV aus) greift
+    die Regel nicht.
+    """
+    if _tv_master_residual_after_shutdown(inp):
+        return True
+    tv_on = inp.tv_player_state is not None and _tv_is_off(inp) is False
+    return lane == LANE_PAUSE_SHUTDOWN and not tv_on
+
+
+def window_decision(
+    plan: "ApplyPlan",
+    lane: Optional[str],
+    *,
+    shutdown_hold: bool = False,
+    has_pending: bool = False,
+    window_age_s: Optional[float] = None,
+    max_wait_s: Optional[float] = None,
+) -> WindowDecision:
+    """Wählt Spur und Fenster für einen EXEC_DEBOUNCE-Plan (pure, #47).
+
+    - Pause → Schnellspur. Ein laufendes Schnellfenster wird nie verlängert, nur
+      der Plan aktualisiert. Aus einem normalen Fenster heraus beginnt es neu:
+      die Restzeit des alten Fensters könnte sonst kürzer sein als der Grind-Race.
+    - Pause beim TV-Ausschalten (``shutdown_hold``) → normales Fenster.
+    - Rücknahme im Schnellfenster → ohne Arbeit verwerfen, sonst neues normales
+      Fenster für die andere Arbeit.
+    - Alles andere unverändert nach `debounce_decision`.
+    """
+    is_pause = plan.homepods_action == ACTION_PAUSE
+    if is_pause and not shutdown_hold:
+        start = lane != LANE_PAUSE_FAST
+        return WindowDecision(True, restart=start, reset_age=start, lane=LANE_PAUSE_FAST)
+    target = LANE_PAUSE_SHUTDOWN if is_pause else LANE_NORMAL
+    if lane == LANE_PAUSE_FAST:
+        if not plan.has_work:
+            return WindowDecision(cancel=True)
+        return WindowDecision(True, restart=True, reset_age=True, lane=target)
+    update, restart = debounce_decision(
+        plan, lane is not None, window_age_s=window_age_s, max_wait_s=max_wait_s
+    )
+    if not plan.has_work:
+        # Fenster schon gefeuert, Ausführung wartet noch auf den Lock: auch dann
+        # darf eine zurückgenommene Aktion nicht mehr laufen.
+        return WindowDecision(update or has_pending, lane=lane)
+    return WindowDecision(update, restart=restart, lane=target)
 
 
 # --------------------------------------------------------------------------- #
