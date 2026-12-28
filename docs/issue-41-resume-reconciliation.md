@@ -23,11 +23,16 @@ the group reports playing. All other start and delayed-repair safety gates stay
 in place. The transient resume_allowed signal is not required after ownership,
 preserving the v0.19.7 unmute fix.
 
-The same completed/failed resume episode does not re-arm on idle/playing or
-action flaps. During an owned resume, manual_playback may turn on without
-cancelling while the recorded or continued content still plays. A changed
-content ID, a new pause/stop, or the stop latch ends the episode. There is no
-periodic playback recovery loop.
+The same completed/failed resume episode does not re-arm on idle/playing
+flaps while the policy keeps asking for start/resume. Once the policy action
+leaves start/resume (for example `none` or a pause), that request is over and
+the next one starts a new episode, even if the old one is still running at that
+moment. An unavailable or unknown policy action does not end the request.
+
+During an owned resume, manual_playback may turn on without cancelling while the
+recorded or continued content still plays. A changed content ID, a new
+pause/stop, or the stop latch ends the episode. There is no periodic playback
+recovery loop.
 
 The action log distinguishes execution_requested, dispatched and executed.
 For managed resume/start actions, executed remains false until health is
