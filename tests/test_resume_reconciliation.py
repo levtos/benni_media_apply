@@ -917,3 +917,125 @@ def test_invalid_owned_dispatch_does_not_call_provider_or_script(runtime, media_
     assert asyncio.run(run()) is False
     assert runtime.calls == []
     assert runtime.coord._radio_dispatch_status()["last_error"] in ("media_id_missing", "media_id_invalid")
+
+
+def _policy_starts(env):
+    return sum(domain == "music_assistant" and action == "play_media" for domain, action, _ in env.calls)
+
+
+def _set_action_entity(env, raw):
+    env.states[env.coord._entity_id(C.CONF_ACTION)] = types.SimpleNamespace(state=raw, attributes={})
+
+
+def _set_action(env, action):
+    env.inputs = replace(env.inputs, action=action)
+    _set_action_entity(env, action)
+
+
+def _policy_tick(env, action):
+    _set_action(env, action)
+    env.coord._compute()
+
+
+def _group_goes_idle(env):
+    """Playback ends without Apply pausing it (another device took over)."""
+    for state in env.states.values():
+        state.state = "idle"
+    env.inputs = replace(env.inputs, planned_station_playing=False)
+
+
+async def _request_start(env, action=C.ACTION_START_RADIO):
+    """Policy asks for a start and Apply executes the resulting plan."""
+    _set_action(env, action)
+    await env.coord._execute(L.ApplyPlan(homepods_action=action, execute=True))
+
+
+async def _finish_episode(env):
+    task = env.coord._playback_recovery_task
+    if task is not None:
+        await task
+
+
+@pytest.mark.parametrize("ended_by", [C.ACTION_NONE, C.ACTION_PAUSE])
+def test_new_policy_request_after_ended_episode_starts_again(runtime, ended_by):
+    async def run():
+        await _request_start(runtime)
+        await _finish_episode(runtime)
+        assert runtime.coord._playback_health == "healthy"
+        _policy_tick(runtime, ended_by)
+        _group_goes_idle(runtime)
+        await _request_start(runtime)
+        await _finish_episode(runtime)
+
+    asyncio.run(run())
+    assert _policy_starts(runtime) == 2
+
+
+def test_request_released_while_episode_runs_does_not_block_next_start(runtime):
+    """No further tick arrives between the end of the episode and the request."""
+    def release_during_settle():
+        runtime.on_wait = None
+        _policy_tick(runtime, C.ACTION_NONE)
+
+    async def run():
+        runtime.on_wait = release_during_settle
+        await _request_start(runtime)
+        assert runtime.coord._playback_recovery_task is not None
+        await _finish_episode(runtime)
+        _group_goes_idle(runtime)
+        await _request_start(runtime)
+        await _finish_episode(runtime)
+
+    asyncio.run(run())
+    assert _policy_starts(runtime) == 2
+
+
+def test_episode_claimed_without_pending_request_leaves_no_marker(runtime):
+    """The action was already "none" when the delayed resume claimed the runner."""
+    async def run():
+        _set_action(runtime, C.ACTION_NONE)
+        runtime.coord._schedule_resume_reconciliation(source="resume")
+        await _finish_episode(runtime)
+        _group_goes_idle(runtime)
+        await _request_start(runtime)
+        await _finish_episode(runtime)
+
+    asyncio.run(run())
+    assert _policy_starts(runtime) == 2
+
+
+def test_continuously_pending_request_does_not_start_twice(runtime):
+    async def run():
+        await _request_start(runtime)
+        # The fake player normally reports "none" once it plays; keep it pending.
+        _set_action(runtime, C.ACTION_START_RADIO)
+        await _finish_episode(runtime)
+        _group_goes_idle(runtime)
+        for _ in range(3):
+            _policy_tick(runtime, C.ACTION_START_RADIO)
+            await _request_start(runtime)
+            await _finish_episode(runtime)
+            runtime.now += 60
+
+    asyncio.run(run())
+    assert _policy_starts(runtime) == 1
+
+
+@pytest.mark.parametrize("raw", ["unavailable", "unknown"])
+def test_unavailable_policy_action_does_not_release_the_episode(runtime, raw):
+    """A policy reload is not a decision and must not restart stopped music."""
+
+    async def run():
+        await _request_start(runtime)
+        _set_action(runtime, C.ACTION_START_RADIO)
+        await _finish_episode(runtime)
+        _group_goes_idle(runtime)
+        # `_build_inputs` maps an unavailable policy action to "none".
+        runtime.inputs = replace(runtime.inputs, action=C.ACTION_NONE)
+        _set_action_entity(runtime, raw)
+        runtime.coord._compute()
+        await _request_start(runtime)
+        await _finish_episode(runtime)
+
+    asyncio.run(run())
+    assert _policy_starts(runtime) == 1

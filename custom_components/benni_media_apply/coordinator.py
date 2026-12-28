@@ -245,6 +245,8 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._wake_start_owned = False
         self._playback_action_log: dict[str, Any] | None = None
         self._resume_episode_finished = False
+        # True, sobald die Policy während/seit der Episode nichts mehr startet.
+        self._resume_request_released = False
         self._resume_content_id: str | None = None
         self._resume_content_type: str | None = None
         self._resume_content_player: str | None = None
@@ -679,6 +681,8 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, *, force_execute: bool = False, sleep_tv_wake: logic.SleepTvWake | None = None
     ) -> dict[str, Any]:
         inputs = self._build_inputs()
+        if self._policy_request_released(inputs):
+            self._release_resume_episode()
         media_blocked = logic.media_block_reason(inputs) is not None
         if self._playback_recovery_stage == "initial_start":
             if self._playback_episode_admitted and self._episode_group_has_played():
@@ -1419,6 +1423,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._resume_episode_expected_content_id = self._resume_content_id
         self._resume_episode_seen_playing = False
         self._resume_episode_dispatched = False
+        self._resume_request_released = self._policy_request_released(inp)
         self._playback_recovery_source = source
         self._playback_recovery_started_at = self.hass.loop.time()
         self._policy_readmission_blocker = None
@@ -1480,6 +1485,22 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 1,
             ),
         }
+
+    def _policy_request_released(self, inp: logic.Inputs) -> bool:
+        """The policy positively no longer asks for a start or resume.
+
+        An unavailable policy action is not a decision (`_build_inputs` maps it
+        to "none"), so it must not release anything.
+        """
+        if inp.action in (ACTION_START_RADIO, ACTION_RESUME):
+            return False
+        return not self._entity_id(CONF_ACTION) or self._state(CONF_ACTION) is not None
+
+    @callback
+    def _release_resume_episode(self) -> None:
+        """The next start/resume is a new request, also after a running episode."""
+        self._resume_request_released = True
+        self._resume_episode_finished = False
 
     def _managed_playback_episode(self, inp: logic.Inputs) -> bool:
         return self._wake_start_owned or inp.planned_station_playing is True
@@ -2193,7 +2214,8 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._playback_recovery_task = None
                 self._wake_start_owned = False
                 if is_resume:
-                    self._resume_episode_finished = True
+                    # Blocks re-arming only while the same request stays pending.
+                    self._resume_episode_finished = not self._resume_request_released
 
     async def _restart_music_assistant(
         self, uri: str | None, health: logic.PlaybackHealth
