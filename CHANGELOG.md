@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.22] - 2026-12-29
+
+- In den ersten 60 Sekunden nach einem Neustart oder Neuladen wird der
+  Subwoofer nicht ausgeschaltet. Bisher ging er bei laufendem Fernseher kurz aus
+  und wieder an.
+- Einschalten geht weiterhin sofort. Ist danach wirklich nichts mehr an, geht
+  der Subwoofer nach Ablauf der Frist aus.
+
 ## [0.19.21] - 2026-12-28
 
 - Die Musik startet wieder von selbst, nachdem ein früherer automatischer Start

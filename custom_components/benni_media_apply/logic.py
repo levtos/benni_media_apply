@@ -96,6 +96,7 @@ class Inputs:
     denon_volume: Optional[float] = None
     subwoofer_configured: bool = False
     subwoofer_state: Optional[str] = None   # "on"/"off"/None
+    subwoofer_off_hold: bool = False        # Startschonfrist: nicht ausschalten
     # Phase 3 (R13/R14 Denon-Nachlauf). None = unbekannt/nicht gebunden ⇒ kein Arm.
     pc_power_on: Optional[bool] = None
     tv_power_on: Optional[bool] = None
@@ -942,8 +943,11 @@ def decide_apply(
             p.denon_action = ACTION_DENON_OFF
             reasons.append("action:denon_off_away")
         if inp.subwoofer_configured and inp.subwoofer_state == "on":
-            p.subwoofer_set = False
-            reasons.append("subwoofer:off_away")
+            if inp.subwoofer_off_hold:
+                reasons.append("subwoofer:off_held_startup")
+            else:
+                p.subwoofer_set = False
+                reasons.append("subwoofer:off_away")
         if not p.execute:
             reasons.append("shadow:apply_disabled")
         p.reasons = reasons
@@ -1083,8 +1087,11 @@ def decide_apply(
     if inp.subwoofer_configured and inp.subwoofer_state in ("on", "off"):
         cur_on = inp.subwoofer_state == "on"
         if inp.subwoofer_allowed != cur_on:
-            p.subwoofer_set = inp.subwoofer_allowed
-            reasons.append("subwoofer:on" if inp.subwoofer_allowed else "subwoofer:off")
+            if cur_on and inp.subwoofer_off_hold:
+                reasons.append("subwoofer:off_held_startup")
+            else:
+                p.subwoofer_set = inp.subwoofer_allowed
+                reasons.append("subwoofer:on" if inp.subwoofer_allowed else "subwoofer:off")
 
     if not p.execute:
         reasons.append("shadow:apply_disabled")

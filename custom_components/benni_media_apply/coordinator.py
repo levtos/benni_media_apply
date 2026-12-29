@@ -92,6 +92,7 @@ from .const import (
     CONF_STOP_LATCH,
     CONF_SUBWOOFER_ALLOWED,
     CONF_SUBWOOFER_SWITCH,
+    STARTUP_SUB_OFF_HOLD_SECONDS,
     CONF_TINY_DELTA,
     CONF_TV_PLAYER,
     CONF_TV_POWER,
@@ -192,6 +193,9 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_state = None
         self._ramp_task = None
         self._ramp_active = False
+        # Startschonfrist Subwoofer: gilt ab Setup, also auch für den First Refresh.
+        self._sub_off_hold = True
+        self._sub_off_hold_unsub = None
         # R2/R3 — Debounce-Fenster + serialisierte Ausführung (latest-wins).
         self._debounce_unsub = None
         self._debounce_deadline: Optional[float] = None   # loop.time(), für remaining_s
@@ -402,6 +406,22 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             timedelta(seconds=DEFAULT_STUCK_MUTE_BACKSTOP_INTERVAL),
         )
         self.entry.async_on_unload(self._stuck_mute_backstop_unsub)
+        self._sub_off_hold_unsub = async_call_later(
+            self.hass, STARTUP_SUB_OFF_HOLD_SECONDS, self._release_sub_off_hold
+        )
+
+    @callback
+    def _release_sub_off_hold(self, _now) -> None:
+        """Schonfrist vorbei: neu rechnen, ein berechtigtes „aus“ greift jetzt."""
+        self._sub_off_hold_unsub = None
+        self._sub_off_hold = False
+        self.async_set_updated_data(self._compute())
+
+    @callback
+    def _cancel_sub_off_hold(self) -> None:
+        if self._sub_off_hold_unsub is not None:
+            self._sub_off_hold_unsub()
+            self._sub_off_hold_unsub = None
 
     @callback
     def _on_state_change(self, event: Event) -> None:
@@ -512,6 +532,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def async_shutdown_ramp(self) -> None:
         """Unload-Hook: laufende Ramp-, Debounce- und Nachlauf-Tasks abbrechen."""
+        self._cancel_sub_off_hold()
         self._cancel_ramp()
         self._cancel_debounce()
         self._cancel_reapply_timer()
@@ -655,6 +676,7 @@ class MediaApplyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             denon_volume=self._attr_float(CONF_DENON_PLAYER, "volume_level"),
             subwoofer_configured=bool(self._entity_id(CONF_SUBWOOFER_SWITCH)),
             subwoofer_state=self._state(CONF_SUBWOOFER_SWITCH),
+            subwoofer_off_hold=self._sub_off_hold,
             # Phase 3 (R13/R14): watt-primäres `powered`-Attribut (FLEET-80) statt
             # State-String — „idle" bei OLED-Watt-Dip darf nicht als aus zählen.
             pc_power_on=self._powered(CONF_PC_POWER),
