@@ -1039,3 +1039,15 @@ def test_unavailable_policy_action_does_not_release_the_episode(runtime, raw):
 
     asyncio.run(run())
     assert _policy_starts(runtime) == 1
+
+
+def test_startup_hold_is_active_from_setup_and_released_by_timer(runtime, monkeypatch):
+    coord = runtime.coord
+    assert coord._sub_off_hold is True
+    computed = []
+    monkeypatch.setattr(coord, "_compute", lambda **kw: computed.append(coord._sub_off_hold) or {})
+
+    coord._release_sub_off_hold(None)
+
+    assert coord._sub_off_hold is False
+    assert computed == [False]

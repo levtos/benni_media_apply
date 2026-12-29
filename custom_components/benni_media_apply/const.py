@@ -134,6 +134,9 @@ CONF_VOL_TARGET_DENON: Final[str] = "volume_target_denon_entity"
 CONF_HOMEPODS_SHOULD_PAUSE: Final[str] = "homepods_should_pause_entity"
 CONF_HOMEPODS_RESUME_ALLOWED: Final[str] = "homepods_resume_allowed_entity"
 CONF_SUBWOOFER_ALLOWED: Final[str] = "subwoofer_allowed_entity"
+# Nach Neustart/Reload sind Media State/Policy kurz unvollständig: so lange wird
+# der Subwoofer nicht ausgeschaltet (Einschalten bleibt sofort möglich).
+STARTUP_SUB_OFF_HOLD_SECONDS: Final[float] = 60.0
 CONF_VOLUME_APPLY_ALLOWED: Final[str] = "volume_apply_allowed_entity"
 # aus media_state:
 CONF_QUIET_MODE: Final[str] = "quiet_mode_entity"
